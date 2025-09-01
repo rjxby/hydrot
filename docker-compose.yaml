@@ -1,0 +1,170 @@
+services:
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite
+    ports:
+      - "10000:10000"
+      - "10001:10001"
+      - "10002:10002"
+    volumes:
+      - ./data/azurite:/data
+
+  ollama:
+    image: ollama/ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ./data/ollama:/root/.ollama
+
+  opensearch:
+    image: opensearchproject/opensearch
+    environment:
+      - discovery.type=single-node
+      - plugins.security.disabled=true
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+      - OPENSEARCH_INITIAL_ADMIN_PASSWORD=${SEARCH_ADMIN_PASSWORD}
+      - cluster.blocks.read_only_allow_delete=false
+      - cluster.blocks.create_index=false
+    ports:
+      - "9200:9200"
+    volumes:
+      - ./data/opensearch:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  init-azurite-queues:
+    image: mcr.microsoft.com/azure-cli
+    depends_on:
+      - azurite
+    env_file:
+      - .env
+    entrypoint: >
+      sh -c "
+        echo 'Waiting for Azurite to be ready...' &&
+        until az storage queue list --connection-string \"$AZURE_QUEUE_CONNECTION_STRING\" >/dev/null 2>&1; do
+          echo 'Azurite not ready, waiting...' &&
+          sleep 2
+        done &&
+        echo 'Creating queues...' &&
+        az storage queue create --name $SUBMISSION_QUEUE --connection-string \"$AZURE_QUEUE_CONNECTION_STRING\" 2>/dev/null || true &&
+        az storage queue create --name $EXTRACTION_QUEUE --connection-string \"$AZURE_QUEUE_CONNECTION_STRING\" 2>/dev/null || true &&
+        az storage queue create --name $CHUNKING_QUEUE --connection-string \"$AZURE_QUEUE_CONNECTION_STRING\" 2>/dev/null || true &&
+        az storage queue create --name $EMBEDDING_QUEUE --connection-string \"$AZURE_QUEUE_CONNECTION_STRING\" 2>/dev/null || true &&
+        az storage queue create --name $INFERENCE_QUEUE --connection-string \"$AZURE_QUEUE_CONNECTION_STRING\" 2>/dev/null || true &&
+        echo 'All queues ready!'
+      "
+
+  init-ollama:
+    image: ollama/ollama
+    depends_on:
+      - ollama
+    environment:
+      - OLLAMA_HOST=ollama:11434
+    volumes:
+      - ./data/ollama:/root/.ollama
+    entrypoint: ["/bin/sh", "-c"]
+    command: >
+      "echo 'Waiting for Ollama to be ready...' &&
+       until ollama list >/dev/null 2>&1; do
+         echo 'Ollama not ready, waiting...' &&
+         sleep 3
+       done &&
+       echo 'Pulling models...' &&
+       ollama pull ${EMBEDDING_MODEL} &&
+       ollama pull ${INFERENCE_MODEL} &&
+       echo 'Models ready!'"
+
+  api:
+    build: .
+    command: uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    depends_on:
+      init-azurite-queues:
+        condition: service_completed_successfully
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  submission-worker:
+    build: .
+    command: python -m backend.worker_main_submission
+    env_file:
+      - .env
+    depends_on:
+      init-azurite-queues:
+        condition: service_completed_successfully
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  extraction-worker:
+    build: .
+    command: python -m backend.worker_main_extraction
+    env_file:
+      - .env
+    depends_on:
+      init-azurite-queues:
+        condition: service_completed_successfully
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  chunking-worker:
+    build: .
+    command: python -m backend.worker_main_chunking
+    env_file:
+      - .env
+    depends_on:
+      init-azurite-queues:
+        condition: service_completed_successfully
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  embedding-worker:
+    build: .
+    command: python -m backend.worker_main_embedding
+    env_file:
+      - .env
+    depends_on:
+      init-azurite-queues:
+        condition: service_completed_successfully
+      init-ollama:
+        condition: service_completed_successfully
+      opensearch:
+        condition: service_healthy
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  inference-worker:
+    build: .
+    command: python -m backend.worker_main_inference
+    env_file:
+      - .env
+    depends_on:
+      init-azurite-queues:
+        condition: service_completed_successfully
+      init-ollama:
+        condition: service_completed_successfully
+      opensearch:
+        condition: service_healthy
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  opensearch-dashboards:
+    image: opensearchproject/opensearch-dashboards
+    ports:
+      - "5601:5601"
+    environment:
+      - OPENSEARCH_HOSTS=["http://opensearch:9200"]
+      - DISABLE_SECURITY_DASHBOARDS_PLUGIN=true
+    depends_on:
+      opensearch:
+        condition: service_healthy
